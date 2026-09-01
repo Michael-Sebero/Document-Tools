@@ -6,6 +6,7 @@ import re
 import csv
 import hashlib
 import shutil
+import subprocess
 import tempfile
 import zipfile
 import tarfile
@@ -13,39 +14,111 @@ from pathlib import Path
 from typing import List, Dict, Set, Optional, Tuple
 from collections import defaultdict
 
-# Optional imports with graceful fallbacks
-try:
-    from pydub import AudioSegment
-    AUDIO_AVAILABLE = True
-except ImportError:
+# Optional imports with graceful fallbacks (auto-installs missing deps)
+def _is_installed(module_name: str) -> bool:
+    """Check whether a module is importable without actually importing it into this namespace."""
+    try:
+        __import__(module_name)
+        return True
+    except ImportError:
+        return False
+
+
+def _pip_install(package: str) -> bool:
+    """Install a package with pip3, using --break-system-packages. Returns True on success."""
+    print(f"Missing dependency '{package}' — installing...")
+    try:
+        subprocess.run(
+            ["pip3", "install", "--break-system-packages", package],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return True
+    except subprocess.CalledProcessError as e:
+        print(f"  Failed to install '{package}': {e.stderr.strip() if e.stderr else e}")
+        return False
+    except FileNotFoundError:
+        print("  pip3 not found on this system; skipping auto-install")
+        return False
+
+
+def _ensure_deps(pairs: List[Tuple[str, str]]) -> bool:
+    """Check each (module_name, pip_package) pair; install any that are missing.
+    Returns True only if every dependency ends up available."""
+    ok = True
+    for module_name, package in pairs:
+        if not _is_installed(module_name):
+            if not _pip_install(package):
+                ok = False
+    return ok
+
+
+# Audio support: pydub
+if _ensure_deps([("pydub", "pydub")]):
+    try:
+        from pydub import AudioSegment
+        AUDIO_AVAILABLE = True
+    except ImportError:
+        AUDIO_AVAILABLE = False
+else:
     AUDIO_AVAILABLE = False
+if not AUDIO_AVAILABLE:
+    print("Warning: pydub unavailable; audio volume adjustment disabled")
 
-try:
-    import pytesseract
-    from PIL import Image
-    OCR_AVAILABLE = True
-except ImportError:
+# OCR support: pytesseract + Pillow
+if _ensure_deps([("pytesseract", "pytesseract"), ("PIL", "Pillow")]):
+    try:
+        import pytesseract
+        from PIL import Image
+        OCR_AVAILABLE = True
+    except ImportError:
+        OCR_AVAILABLE = False
+else:
     OCR_AVAILABLE = False
+if not OCR_AVAILABLE:
+    print("Warning: OCR dependencies unavailable; text extraction from images disabled")
 
-try:
-    import PyPDF2
-    import docx
-    import magic
-    import chardet
-    DOCUMENT_AVAILABLE = True
-except ImportError:
+# Document support: PyPDF2, python-docx, python-magic, chardet
+if _ensure_deps([
+    ("PyPDF2", "PyPDF2"),
+    ("docx", "python-docx"),
+    ("magic", "python-magic"),
+    ("chardet", "chardet"),
+]):
+    try:
+        import PyPDF2
+        import docx
+        import magic
+        import chardet
+        DOCUMENT_AVAILABLE = True
+    except ImportError:
+        DOCUMENT_AVAILABLE = False
+else:
     DOCUMENT_AVAILABLE = False
+if not DOCUMENT_AVAILABLE:
+    print("Warning: document-parsing dependencies unavailable; some document features disabled")
 
-try:
-    import requests
-    from urllib.parse import urljoin, urlparse
-    from bs4 import BeautifulSoup
-    import cssutils
-    import logging
-    cssutils.log.setLevel(logging.CRITICAL)
-    FONT_AVAILABLE = True
-except ImportError:
+# Web font extraction support: requests, beautifulsoup4, cssutils
+if _ensure_deps([
+    ("requests", "requests"),
+    ("bs4", "beautifulsoup4"),
+    ("cssutils", "cssutils"),
+]):
+    try:
+        import requests
+        from urllib.parse import urljoin, urlparse
+        from bs4 import BeautifulSoup
+        import cssutils
+        import logging
+        cssutils.log.setLevel(logging.CRITICAL)
+        FONT_AVAILABLE = True
+    except ImportError:
+        FONT_AVAILABLE = False
+else:
     FONT_AVAILABLE = False
+if not FONT_AVAILABLE:
+    print("Warning: web font extraction dependencies unavailable")
 
 
 def get_key():
