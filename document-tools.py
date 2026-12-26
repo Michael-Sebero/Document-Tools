@@ -3,33 +3,24 @@
 import os
 import sys
 import re
-import csv
-import hashlib
+import codecs
+import importlib
 import shutil
 import subprocess
 import tempfile
 import zipfile
-import tarfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import List, Dict, Set, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 from collections import defaultdict
-
-# Optional imports with graceful fallbacks (auto-installs missing deps)
-def _is_installed(module_name: str) -> bool:
-    """Check whether a module is importable without actually importing it into this namespace."""
-    try:
-        __import__(module_name)
-        return True
-    except ImportError:
-        return False
-
+from urllib.parse import unquote, urldefrag, urljoin, urlparse
 
 def _pip_install(package: str) -> bool:
-    """Install a package with pip3, using --break-system-packages. Returns True on success."""
+    """Install a package with this interpreter's pip, using --break-system-packages. Returns True on success."""
     print(f"Missing dependency '{package}' — installing...")
     try:
         subprocess.run(
-            ["pip3", "install", "--break-system-packages", package],
+            [sys.executable, "-m", "pip", "install", "--break-system-packages", package],
             check=True,
             capture_output=True,
             text=True,
@@ -38,87 +29,34 @@ def _pip_install(package: str) -> bool:
     except subprocess.CalledProcessError as e:
         print(f"  Failed to install '{package}': {e.stderr.strip() if e.stderr else e}")
         return False
-    except FileNotFoundError:
-        print("  pip3 not found on this system; skipping auto-install")
+    except OSError as e:
+        print(f"  Could not run pip: {e}")
         return False
 
 
-def _ensure_deps(pairs: List[Tuple[str, str]]) -> bool:
-    """Check each (module_name, pip_package) pair; install any that are missing.
-    Returns True only if every dependency ends up available."""
-    ok = True
-    for module_name, package in pairs:
-        if not _is_installed(module_name):
-            if not _pip_install(package):
-                ok = False
-    return ok
-
-
-# Audio support: pydub
-if _ensure_deps([("pydub", "pydub")]):
+def _load(module_name: str, package: str):
+    """Import a module when a feature first needs it, installing its package if missing."""
     try:
-        from pydub import AudioSegment
-        AUDIO_AVAILABLE = True
+        return importlib.import_module(module_name)
     except ImportError:
-        AUDIO_AVAILABLE = False
-else:
-    AUDIO_AVAILABLE = False
-if not AUDIO_AVAILABLE:
-    print("Warning: pydub unavailable; audio volume adjustment disabled")
+        pass
+    if _pip_install(package):
+        importlib.invalidate_caches()
+        try:
+            return importlib.import_module(module_name)
+        except ImportError as e:
+            print(f"  Could not import '{module_name}': {e}")
+    return None
 
-# OCR support: pytesseract + Pillow
-if _ensure_deps([("pytesseract", "pytesseract"), ("PIL", "Pillow")]):
-    try:
-        import pytesseract
-        from PIL import Image
-        OCR_AVAILABLE = True
-    except ImportError:
-        OCR_AVAILABLE = False
-else:
-    OCR_AVAILABLE = False
-if not OCR_AVAILABLE:
-    print("Warning: OCR dependencies unavailable; text extraction from images disabled")
 
-# Document support: PyPDF2, python-docx, python-magic, chardet
-if _ensure_deps([
-    ("PyPDF2", "PyPDF2"),
-    ("docx", "python-docx"),
-    ("magic", "python-magic"),
-    ("chardet", "chardet"),
-]):
-    try:
-        import PyPDF2
-        import docx
-        import magic
-        import chardet
-        DOCUMENT_AVAILABLE = True
-    except ImportError:
-        DOCUMENT_AVAILABLE = False
-else:
-    DOCUMENT_AVAILABLE = False
-if not DOCUMENT_AVAILABLE:
-    print("Warning: document-parsing dependencies unavailable; some document features disabled")
-
-# Web font extraction support: requests, beautifulsoup4, cssutils
-if _ensure_deps([
-    ("requests", "requests"),
-    ("bs4", "beautifulsoup4"),
-    ("cssutils", "cssutils"),
-]):
-    try:
-        import requests
-        from urllib.parse import urljoin, urlparse
-        from bs4 import BeautifulSoup
-        import cssutils
-        import logging
-        cssutils.log.setLevel(logging.CRITICAL)
-        FONT_AVAILABLE = True
-    except ImportError:
-        FONT_AVAILABLE = False
-else:
-    FONT_AVAILABLE = False
-if not FONT_AVAILABLE:
-    print("Warning: web font extraction dependencies unavailable")
+def _load_pdf():
+    """Import pypdf, or its predecessor PyPDF2 if only that is installed."""
+    for name in ("pypdf", "PyPDF2"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            pass
+    return _load("pypdf", "pypdf")
 
 
 def get_key():
@@ -130,25 +68,20 @@ def get_key():
     old_settings = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
-        ch = sys.stdin.read(1)
-        
-        # Handle escape sequences (arrow keys)
-        if ch == '\x1b':
-            ch2 = sys.stdin.read(1)
-            if ch2 == '[':
-                ch3 = sys.stdin.read(1)
-                if ch3 == 'A':
-                    return 'UP'
-                elif ch3 == 'B':
-                    return 'DOWN'
-        elif ch in '\r\n':
-            return 'ENTER'
-        elif ch == '\x03':  # Ctrl+C
-            return 'CTRL_C'
-        
-        return ch
+        # One read returns a whole escape sequence, so a lone Esc does not block
+        data = os.read(fd, 8)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    
+    if data in (b'\x1b[A', b'\x1bOA'):
+        return 'UP'
+    if data in (b'\x1b[B', b'\x1bOB'):
+        return 'DOWN'
+    if data[:1] in (b'\r', b'\n'):
+        return 'ENTER'
+    if data[:1] in (b'\x03', b''):  # Ctrl+C or closed terminal
+        return 'CTRL_C'
+    return data.decode(errors='replace')
 
 
 def clear():
@@ -158,18 +91,18 @@ def clear():
 
 class Config:
     """Central configuration"""
-    CHUNK_SIZE = 8192
+    CHUNK_SIZE = 1 << 20
     OUTPUT_FOLDER = "Output"
     
     # File type definitions
-    IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.ico', '.heic', '.webp', '.tiff'}
+    IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.ico', '.heic', '.heif', '.webp', '.tif', '.tiff'}
     VIDEO_EXTS = {'.webm', '.mp4', '.mov', '.flv', '.avi', '.mkv', '.wmv', '.rmvb', '.3gp', '.m4v'}
     AUDIO_EXTS = {'.m4a', '.mp3', '.ogg', '.opus', '.flac', '.alac', '.wav', '.amr', '.aac', '.m4b', '.m4p'}
     DOCUMENT_EXTS = {'.txt', '.md', '.log', '.conf', '.doc', '.docx', '.pdf', '.ppt', '.pptx', 
                      '.xls', '.xlsx', '.odt', '.rtf', '.json', '.xml', '.yaml', '.yml', 
                      '.ini', '.cfg', '.properties', '.csv', '.tsv'}
     CODE_EXTS = {'.py', '.js', '.html', '.css', '.java', '.c', '.cpp', '.h', '.sh', '.bat', '.ps1', '.sql'}
-    ARCHIVE_EXTS = {'.zip', '.tar', '.tar.gz', '.rar', '.gz', '.7z'}
+    ARCHIVE_EXTS = {'.zip', '.tar', '.tgz', '.gz', '.bz2', '.xz', '.zst', '.rar', '.7z'}
     FONT_EXTS = {'.ttf', '.otf', '.woff', '.woff2', '.eot'}
 
 
@@ -194,7 +127,7 @@ class PathUtils:
     @staticmethod
     def ensure_unique(filepath: Path) -> Path:
         """Ensure filepath is unique by adding counter if needed"""
-        if not filepath.exists():
+        if not os.path.lexists(filepath):
             return filepath
         
         stem = filepath.stem
@@ -204,7 +137,7 @@ class PathUtils:
         
         while True:
             new_path = parent / f"{stem}_{counter}{suffix}"
-            if not new_path.exists():
+            if not os.path.lexists(new_path):
                 return new_path
             counter += 1
     
@@ -220,7 +153,7 @@ class FileScanner:
     """File system scanning utilities"""
     
     @staticmethod
-    def scan(location: Path, extensions: Set[str] = None, recursive: bool = False) -> List[Path]:
+    def scan(location: Path, extensions: Optional[Set[str]] = None, recursive: bool = False) -> List[Path]:
         """Scan for files with specified extensions"""
         files = []
         
@@ -229,10 +162,11 @@ class FileScanner:
                 files.append(location)
         elif location.is_dir():
             if recursive:
-                for root, _, filenames in os.walk(location):
+                for root, dirs, filenames in os.walk(location):
+                    dirs[:] = [d for d in dirs if d != '.git']
                     for filename in filenames:
                         filepath = Path(root) / filename
-                        if extensions is None or filepath.suffix.lower() in extensions:
+                        if (extensions is None or filepath.suffix.lower() in extensions) and filepath.is_file():
                             files.append(filepath)
             else:
                 for item in location.iterdir():
@@ -266,16 +200,190 @@ class UserInput:
             print(f"Invalid choice. Please enter one of: {', '.join(valid_choices)}")
 
 
+class TextFile:
+    """Encoding-aware access to plain text files"""
+
+    BOMS = (
+        (codecs.BOM_UTF8, 'utf-8-sig'),
+        (codecs.BOM_UTF32_LE, 'utf-32'),
+        (codecs.BOM_UTF32_BE, 'utf-32'),
+        (codecs.BOM_UTF16_LE, 'utf-16'),
+        (codecs.BOM_UTF16_BE, 'utf-16'),
+    )
+
+    @staticmethod
+    def encoding(filepath: Path) -> Optional[str]:
+        """Return the encoding that decodes the whole file, or None for binary files"""
+        with open(filepath, 'rb') as f:
+            head = f.read(4)
+        for bom, name in TextFile.BOMS:
+            if head.startswith(bom):
+                return name
+
+        decoders = {name: codecs.getincrementaldecoder(name)() for name in ('utf-8', 'cp1252')}
+        with open(filepath, 'rb') as f:
+            while True:
+                chunk = f.read(Config.CHUNK_SIZE)
+                if b'\0' in chunk:
+                    return None
+                for name in list(decoders):
+                    try:
+                        decoders[name].decode(chunk, final=not chunk)
+                    except UnicodeDecodeError:
+                        del decoders[name]
+                if not chunk:
+                    return next(iter(decoders), 'latin-1')
+
+    @staticmethod
+    def write(filepath: Path, data: bytes):
+        """Replace a file's contents in one step, keeping its permissions"""
+        filepath = filepath.resolve()
+        fd, temp = tempfile.mkstemp(dir=filepath.parent, prefix='.document-tools-')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+            shutil.copymode(filepath, temp)
+            os.replace(temp, filepath)
+        except BaseException:
+            os.unlink(temp)
+            raise
+
+
+class DocumentReader:
+    """Read lines of text from plain text, PDF, Office and OpenDocument files"""
+
+    WORD = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+    DRAWING = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+    SHEET = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+    ODF = '{urn:oasis:names:tc:opendocument:xmlns:text:1.0}'
+
+    @staticmethod
+    def lines(filepath: Path) -> Iterator[Tuple[object, str]]:
+        """Yield (location, text) for each line, paragraph or cell"""
+        readers = {
+            '.pdf': DocumentReader._pdf,
+            '.docx': DocumentReader._docx,
+            '.pptx': DocumentReader._pptx,
+            '.xlsx': DocumentReader._xlsx,
+            '.odt': DocumentReader._odt,
+        }
+        reader = readers.get(filepath.suffix.lower())
+        if reader:
+            return reader(filepath)
+
+        encoding = TextFile.encoding(filepath)
+        if encoding is None:
+            return DocumentReader._binary(filepath)
+        return DocumentReader._text(filepath, encoding)
+
+    @staticmethod
+    def _text(filepath: Path, encoding: str) -> Iterator[Tuple[int, str]]:
+        with open(filepath, 'r', encoding=encoding, errors='replace') as f:
+            for number, line in enumerate(f, 1):
+                yield number, line.rstrip('\n')
+
+    @staticmethod
+    def _binary(filepath: Path) -> Iterator[Tuple[str, str]]:
+        """Readable text runs in legacy .doc/.xls/.ppt and other binary files"""
+        data = filepath.read_bytes()
+        for match in re.finditer(rb'(?:[\x20-\x7e\xa0-\xff]\0){4,}|[\x20-\x7e\xa0-\xff]{4,}', data):
+            run = match.group()
+            text = run.decode('utf-16-le') if run[1] == 0 else run.decode('cp1252', errors='replace')
+            yield f"Byte {match.start()}", text
+
+    @staticmethod
+    def _pdf(filepath: Path) -> Iterator[Tuple[str, str]]:
+        pdf = _load_pdf()
+        if pdf is None:
+            raise RuntimeError("PDF support needs the pypdf package")
+        with open(filepath, 'rb') as f:
+            reader = pdf.PdfReader(f)
+            if reader.is_encrypted and not reader.decrypt(''):
+                raise RuntimeError("PDF is password-protected")
+            for page_num, page in enumerate(reader.pages, 1):
+                for number, line in enumerate((page.extract_text() or '').splitlines(), 1):
+                    yield f"Page {page_num}, Line {number}", line
+
+    @staticmethod
+    def _parts(archive: zipfile.ZipFile, pattern: str) -> List[str]:
+        """Archive members matching a pattern, in numeric order (slide2 before slide10)"""
+        found = [name for name in archive.namelist() if re.fullmatch(pattern, name)]
+        return sorted(found, key=lambda name: (re.sub(r'\d+', '', name), int((re.findall(r'\d+', name) or [0])[-1])))
+
+    @staticmethod
+    def _join(element: ET.Element, ns: str) -> str:
+        """Text of one paragraph, with tabs and line breaks kept"""
+        pieces = []
+        for node in element.iter():
+            if node.tag == ns + 't':
+                pieces.append(node.text or '')
+            elif node.tag == ns + 'tab' and not node.attrib:
+                pieces.append('\t')
+            elif node.tag in (ns + 'br', ns + 'cr'):
+                pieces.append(' ')
+        return ''.join(pieces)
+
+    @staticmethod
+    def _docx(filepath: Path) -> Iterator[Tuple[str, str]]:
+        ns = DocumentReader.WORD
+        with zipfile.ZipFile(filepath) as archive:
+            for part in ['word/document.xml'] + DocumentReader._parts(
+                    archive, r'word/(?:header\d*|footer\d*|footnotes|endnotes|comments)\.xml'):
+                label = "Paragraph" if part == 'word/document.xml' else f"{Path(part).stem.capitalize()}, Paragraph"
+                for number, para in enumerate(ET.fromstring(archive.read(part)).iter(ns + 'p'), 1):
+                    yield f"{label} {number}", DocumentReader._join(para, ns)
+
+    @staticmethod
+    def _pptx(filepath: Path) -> Iterator[Tuple[str, str]]:
+        ns = DocumentReader.DRAWING
+        with zipfile.ZipFile(filepath) as archive:
+            for folder, label in (('slides/slide', 'Slide'), ('notesSlides/notesSlide', 'Notes')):
+                for part in DocumentReader._parts(archive, rf'ppt/{folder}\d+\.xml'):
+                    number = re.findall(r'\d+', part)[-1]
+                    for line, para in enumerate(ET.fromstring(archive.read(part)).iter(ns + 'p'), 1):
+                        yield f"{label} {number}, Line {line}", DocumentReader._join(para, ns)
+
+    @staticmethod
+    def _xlsx(filepath: Path) -> Iterator[Tuple[str, str]]:
+        ns = DocumentReader.SHEET
+        with zipfile.ZipFile(filepath) as archive:
+            shared = []
+            if 'xl/sharedStrings.xml' in archive.namelist():
+                root = ET.fromstring(archive.read('xl/sharedStrings.xml'))
+                shared = [DocumentReader._join(item, ns) for item in root.iter(ns + 'si')]
+            for part in DocumentReader._parts(archive, r'xl/worksheets/sheet\d+\.xml'):
+                sheet = Path(part).stem.capitalize()
+                for cell in ET.fromstring(archive.read(part)).iter(ns + 'c'):
+                    value = cell.findtext(ns + 'v', '')
+                    if cell.get('t') == 's' and value:
+                        value = shared[int(value)]
+                    elif cell.get('t') == 'inlineStr':
+                        value = DocumentReader._join(cell, ns)
+                    if value:
+                        yield f"{sheet} {cell.get('r', '?')}", value
+
+    @staticmethod
+    def _odt(filepath: Path) -> Iterator[Tuple[str, str]]:
+        ns = DocumentReader.ODF
+        with zipfile.ZipFile(filepath) as archive:
+            root = ET.fromstring(archive.read('content.xml'))
+        number = 0
+        for para in root.iter():
+            if para.tag in (ns + 'p', ns + 'h'):
+                number += 1
+                yield f"Paragraph {number}", ''.join(para.itertext())
+
+
 class AudioProcessor:
     """Audio file processing operations"""
-    
+
     @staticmethod
     def adjust_volume():
         """Adjust volume of audio files"""
-        if not AUDIO_AVAILABLE:
-            print("Error: pydub not installed. Run: pip install pydub")
+        if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
+            print("Error: ffmpeg is not installed")
             return
-        
+
         input_path = PathUtils.get_valid_path("Enter file or directory path: ")
         if not input_path:
             return
@@ -301,13 +409,13 @@ class AudioProcessor:
     def _process_files(input_path: Path, adjustment: float, increase: bool):
         """Process audio files for volume adjustment"""
         base_dir = input_path.parent if input_path.is_file() else input_path
-        output_folder = PathUtils.get_output_folder(base_dir)
-        
         audio_files = FileScanner.scan(input_path, Config.AUDIO_EXTS)
-        
+
         if not audio_files:
             print("No audio files found")
             return
+
+        output_folder = PathUtils.get_output_folder(base_dir)
         
         print(f"\nProcessing {len(audio_files)} files...\n")
         
@@ -321,16 +429,52 @@ class AudioProcessor:
     
     @staticmethod
     def _adjust_file(filepath: Path, output_folder: Path, adjustment: float, increase: bool):
-        """Adjust volume of a single audio file"""
-        audio = AudioSegment.from_file(str(filepath))
-        adjustment_db = adjustment if increase else -adjustment
-        adjusted = audio + adjustment_db
-        
+        """Scale the amplitude of an audio file by a percentage, keeping its codec, tags and cover"""
         output_path = output_folder / filepath.name
-        file_format = filepath.suffix[1:]  # Remove leading dot
-        
-        adjusted.export(str(output_path), format=file_format)
+
+        factor = 1 + (adjustment if increase else -adjustment) / 100
+        command = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(filepath), '-map', '0:a:0',
+                   '-af', f'volume={factor:.6f}', *AudioProcessor._codec_args(filepath)]
+        if filepath.suffix.lower() in {'.mp3', '.m4a', '.m4b', '.flac'}:
+            command += ['-map', '0:v?', '-c:v', 'copy', '-disposition:v', 'attached_pic']
+        command += ['-map_metadata', '0', str(output_path)]
+
+        result = subprocess.run(command, capture_output=True, text=True, errors='replace')
+        if result.returncode != 0:
+            output_path.unlink(missing_ok=True)
+            raise RuntimeError((result.stderr.strip().splitlines() or ["ffmpeg failed"])[-1])
         print(f"Saved: {output_path}")
+
+    @staticmethod
+    def _codec_args(filepath: Path) -> List[str]:
+        """Encoder settings that match the source codec, bit rate and bit depth"""
+        result = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_entries',
+             'stream=codec_name,sample_fmt,channels,bit_rate:format=bit_rate',
+             '-of', 'default=noprint_wrappers=1', str(filepath)],
+            capture_output=True, text=True, errors='replace'
+        )
+        info = {}
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition('=')
+            if value not in ('', 'N/A'):
+                info.setdefault(key, value)
+
+        codec = info.get('codec_name', '')
+        if codec.startswith('pcm_'):
+            return ['-c:a', codec]
+        if codec in ('flac', 'alac') and 'sample_fmt' in info:
+            return ['-c:a', codec, '-sample_fmt', info['sample_fmt']]
+
+        encoders = {'mp3': 'libmp3lame', 'opus': 'libopus', 'vorbis': 'libvorbis', 'aac': 'aac',
+                    'amr_nb': 'libopencore_amrnb'}
+        args = ['-c:a', encoders[codec]] if codec in encoders else []
+        if 'bit_rate' in info:
+            bit_rate = int(info['bit_rate'])
+            if codec == 'opus':
+                bit_rate = min(bit_rate, 256000 * int(info.get('channels', 2)))
+            args += ['-b:a', str(bit_rate)]
+        return args
 
 
 class DocumentProcessor:
@@ -346,15 +490,15 @@ class DocumentProcessor:
             return
         
         try:
-            lines1 = set(DocumentProcessor._read_file(file1))
-            lines2 = set(DocumentProcessor._read_file(file2))
+            lines1 = DocumentProcessor._read_file(file1)
+            lines2 = DocumentProcessor._read_file(file2)
             
             common = lines1.intersection(lines2)
             diff1 = lines1 - common
             diff2 = lines2 - common
             
             desktop = Path.home() / 'Desktop'
-            output_path = desktop / "comparison_output.txt"
+            output_path = (desktop if desktop.is_dir() else Path.home()) / "comparison_output.txt"
             
             DocumentProcessor._write_comparison(output_path, file1, file2, common, diff1, diff2)
             print(f"\nComparison saved to: {output_path}")
@@ -363,23 +507,18 @@ class DocumentProcessor:
             print(f"Error: {e}")
     
     @staticmethod
-    def _read_file(filepath: Path) -> List[str]:
-        """Read file lines with encoding fallback"""
-        for encoding in ['utf-8', 'latin-1', 'cp1252']:
-            try:
-                with open(filepath, 'r', encoding=encoding, errors='replace') as f:
-                    return f.readlines()
-            except (UnicodeDecodeError, LookupError):
-                continue
-        return []
-    
+    def _read_file(filepath: Path) -> Set[str]:
+        """Read the distinct non-blank lines of a document"""
+        lines = (text.rstrip() for _, text in DocumentReader.lines(filepath))
+        return {line for line in lines if line}
+
     @staticmethod
     def _write_comparison(output: Path, file1: Path, file2: Path, 
                          common: Set[str], diff1: Set[str], diff2: Set[str]):
         """Write comparison results to file"""
         border = "=" * 20
         
-        with open(output, 'w', encoding='utf-8') as f:
+        with open(output, 'w', encoding='utf-8', errors='replace') as f:
             f.write(f"{border} Common Lines {border}\n")
             f.write('\n'.join(sorted(common)))
             
@@ -419,31 +558,46 @@ class DuplicateRemover:
     @staticmethod
     def _process_file(filepath: Path):
         """Process single file to remove duplicates"""
-        with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
+        prefix = "output_"
+        if filepath.name.startswith(prefix) and (filepath.parent / filepath.name[len(prefix):]).is_file():
+            return
+
+        encoding = TextFile.encoding(filepath)
+        if encoding is None:
+            print(f"Skipped binary file: {filepath.name}")
+            return
+
+        with open(filepath, 'r', encoding=encoding, newline='') as f:
             lines = f.readlines()
-        
-        unique_lines = sorted(set(lines))
-        
-        output_path = filepath.parent / f"output_{filepath.name}"
-        
-        with open(output_path, 'w', encoding='utf-8') as f:
-            f.writelines(unique_lines)
-        
+
+        # The last line may lack a newline, so compare lines without their endings
+        newline = '\r\n' if lines and lines[0].endswith('\r\n') else '\n'
+        unique_lines = sorted({line.rstrip('\r\n') for line in lines})
+
+        output_path = filepath.parent / f"{prefix}{filepath.name}"
+
+        with open(output_path, 'w', encoding=encoding, newline='') as f:
+            f.writelines(line + newline for line in unique_lines)
+
         print(f"Processed: {filepath.name} → {output_path.name}")
 
 
 class TextExtractor:
     """Extract text from images using OCR"""
+
+    IMAGE_EXTS = Config.IMAGE_EXTS - {'.svg'}
     
     @staticmethod
     def extract_text():
         """Extract text from images in directory or single file"""
-        if not OCR_AVAILABLE:
+        if not (_load("PIL", "Pillow") and _load("pytesseract", "pytesseract")):
             print("Error: OCR libraries not installed")
             print("Run: pip install pytesseract pillow")
-            print("Also install Tesseract OCR system package")
             return
-        
+        if not shutil.which('tesseract'):
+            print("Error: The Tesseract OCR system package is not installed")
+            return
+
         source = PathUtils.get_valid_path("Enter source (file or directory): ")
         if not source:
             return
@@ -456,7 +610,7 @@ class TextExtractor:
     @staticmethod
     def _process_directory(directory: Path):
         """Process all images in directory"""
-        images = FileScanner.scan(directory, Config.IMAGE_EXTS)
+        images = FileScanner.scan(directory, TextExtractor.IMAGE_EXTS)
         
         if not images:
             print("No image files found")
@@ -473,8 +627,8 @@ class TextExtractor:
     @staticmethod
     def _process_file(filepath: Path):
         """Process single image file"""
-        if filepath.suffix.lower() not in Config.IMAGE_EXTS:
-            print(f"Error: Not a supported image format")
+        if filepath.suffix.lower() not in TextExtractor.IMAGE_EXTS:
+            print("Error: Not a supported image format")
             return
         
         print(f"\n{'='*70}")
@@ -485,9 +639,16 @@ class TextExtractor:
     @staticmethod
     def _extract_from_image(filepath: Path):
         """Extract text from single image"""
+        import pytesseract
+        from PIL import Image, ImageOps, ImageSequence
+
         try:
-            img = Image.open(filepath)
-            text = pytesseract.image_to_string(img).strip()
+            with Image.open(filepath) as img:
+                # TIFF files can hold several scanned pages
+                pages = ImageSequence.Iterator(img) if filepath.suffix.lower() in {'.tif', '.tiff'} else [img]
+                text = '\n\n'.join(
+                    pytesseract.image_to_string(ImageOps.exif_transpose(page)).strip() for page in pages
+                ).strip()
             
             if text:
                 print(text)
@@ -503,10 +664,6 @@ class FileSearcher:
     @staticmethod
     def find_word():
         """Search directory for word in documents"""
-        if not DOCUMENT_AVAILABLE:
-            print("Warning: Some document types may not be searchable")
-            print("Install: pip install PyPDF2 python-docx python-magic chardet")
-        
         directory = PathUtils.get_valid_path("Enter directory to search: ")
         if not directory or not directory.is_dir():
             print("Error: Invalid directory")
@@ -543,76 +700,19 @@ class FileSearcher:
         return results, total_matches
     
     @staticmethod
-    def _search_file(filepath: Path, pattern: re.Pattern) -> List[Tuple[int, str]]:
+    def _search_file(filepath: Path, pattern: re.Pattern) -> List[Tuple[object, str]]:
         """Search single file for pattern"""
         matches = []
-        
+
         try:
-            if filepath.suffix == '.pdf' and DOCUMENT_AVAILABLE:
-                matches = FileSearcher._search_pdf(filepath, pattern)
-            elif filepath.suffix == '.docx' and DOCUMENT_AVAILABLE:
-                matches = FileSearcher._search_docx(filepath, pattern)
-            else:
-                matches = FileSearcher._search_text(filepath, pattern)
+            for location, text in DocumentReader.lines(filepath):
+                if pattern.search(text):
+                    matches.append((location, text.strip()))
         except Exception as e:
-            print(f"Error reading {filepath.name}: {e}")
-        
-        return matches
-    
-    @staticmethod
-    def _search_text(filepath: Path, pattern: re.Pattern) -> List[Tuple[int, str]]:
-        """Search text file (streaming to avoid OOM on large files)"""
-        matches = []
-
-        encodings = ['utf-8', 'latin-1', 'cp1252']
-        for encoding in encodings:
-            try:
-                with open(filepath, 'r', encoding=encoding, errors='replace') as f:
-                    for i, line in enumerate(f, 1):
-                        if pattern.search(line):
-                            matches.append((i, line.strip()))
-                break
-            except (UnicodeDecodeError, LookupError):
-                continue
-            except Exception:
-                break
+            print(f"Error reading {filepath}: {e}")
 
         return matches
-    
-    @staticmethod
-    def _search_pdf(filepath: Path, pattern: re.Pattern) -> List[Tuple[str, str]]:
-        """Search PDF file"""
-        matches = []
-        
-        try:
-            with open(filepath, 'rb') as f:
-                reader = PyPDF2.PdfReader(f)
-                for page_num, page in enumerate(reader.pages, 1):
-                    text = page.extract_text()
-                    if text:
-                        for i, line in enumerate(text.split('\n'), 1):
-                            if pattern.search(line):
-                                matches.append((f"Page {page_num}, Line {i}", line.strip()))
-        except Exception:
-            pass
-        
-        return matches
-    
-    @staticmethod
-    def _search_docx(filepath: Path, pattern: re.Pattern) -> List[Tuple[str, str]]:
-        """Search DOCX file"""
-        matches = []
-        
-        try:
-            doc = docx.Document(filepath)
-            for para_num, para in enumerate(doc.paragraphs, 1):
-                if pattern.search(para.text):
-                    matches.append((f"Paragraph {para_num}", para.text.strip()))
-        except Exception:
-            pass
-        
-        return matches
-    
+
     @staticmethod
     def _display_results(results: Dict, total: int, keyword: str):
         """Display search results"""
@@ -671,23 +771,30 @@ class KeywordProcessor:
     @staticmethod
     def _extract_from_file(filepath: Path, keyword: str):
         """Extract lines containing keyword from file"""
-        with open(filepath, 'rb') as f:
-            lines = f.readlines()
-        
-        keyword_bytes = keyword.encode('utf-8')
-        filtered = [line for line in lines if keyword_bytes in line]
-        
+        suffix = "_filtered"
+        source_stem = filepath.stem.removesuffix(suffix)
+        if source_stem not in ('', filepath.stem) and filepath.with_stem(source_stem).is_file():
+            return
+
+        encoding = TextFile.encoding(filepath)
+        if encoding is None:
+            return
+
+        with open(filepath, 'r', encoding=encoding, newline='') as f:
+            filtered = [line for line in f if keyword in line]
+
         if filtered:
-            output_path = filepath.parent / f"{filepath.stem}_filtered.txt"
-            with open(output_path, 'wb') as f:
+            output_path = filepath.with_stem(filepath.stem + suffix)
+            with open(output_path, 'w', encoding=encoding, newline='') as f:
                 f.writelines(filtered)
             print(f"Saved: {output_path}")
-    
+
     @staticmethod
     def replace_keyword():
         """Replace keyword in files"""
         directory = PathUtils.get_valid_path("Directory path: ")
         if not directory or not directory.is_dir():
+            print("Error: Invalid directory")
             return
         
         recursive = UserInput.yes_no("Apply recursively?")
@@ -715,20 +822,24 @@ class KeywordProcessor:
     
     @staticmethod
     def _replace_in_file(filepath: Path, old_text: str, new_text: str) -> bool:
-        """Replace text in single file"""
-        try:
-            with open(filepath, 'r', encoding='utf-8', errors='replace') as f:
-                content = f.read()
-            
-            if old_text in content:
-                updated = content.replace(old_text, new_text)
-                with open(filepath, 'w', encoding='utf-8') as f:
-                    f.write(updated)
-                return True
-        except Exception:
-            pass
-        
-        return False
+        """Replace text in single file, leaving its encoding and line endings unchanged"""
+        encoding = TextFile.encoding(filepath)
+        if encoding is None:
+            return False
+
+        data = filepath.read_bytes()
+        # Codecs that keep the byte order mark as text, so it is written back as it was
+        if encoding == 'utf-8-sig':
+            encoding = 'utf-8'
+        elif encoding in ('utf-16', 'utf-32'):
+            encoding += '-le' if data[:1] == b'\xff' else '-be'
+
+        content = data.decode(encoding)
+        if old_text not in content:
+            return False
+
+        TextFile.write(filepath, content.replace(old_text, new_text).encode(encoding))
+        return True
 
 
 class FontExtractor:
@@ -737,9 +848,9 @@ class FontExtractor:
     @staticmethod
     def extract_fonts():
         """Extract fonts from a webpage URL"""
-        if not FONT_AVAILABLE:
+        if not (_load("requests", "requests") and _load("bs4", "beautifulsoup4")):
             print("Error: Required libraries not installed.")
-            print("Run: pip install requests beautifulsoup4 cssutils")
+            print("Run: pip install requests beautifulsoup4")
             return
 
         url = input("Enter webpage URL: ").strip()
@@ -769,56 +880,72 @@ class FontExtractor:
             return {'.ttf', '.otf', '.woff', '.woff2', '.eot'}
         return {'.ttf'}
 
+    FORMATS = {
+        'truetype': '.ttf', 'opentype': '.otf', 'woff': '.woff',
+        'woff2': '.woff2', 'embedded-opentype': '.eot'
+    }
+
     @staticmethod
-    def _extract_fonts_from_css(css_text: str, base_url: str, extensions: Set[str]) -> List[str]:
-        """Extract font URLs from CSS text"""
-        fonts = []
+    def _extract_fonts_from_css(css_text: str, base_url: str, extensions: Set[str]) -> Dict[str, str]:
+        """Map font URLs in CSS text to their file extension"""
+        fonts = {}
+        pattern = r"""url\(\s*(["']?)(.*?)\1\s*\)(?:\s*format\(\s*["']?([\w-]+))?"""
 
-        try:
-            sheet = cssutils.parseString(css_text)
-            for rule in sheet:
-                if rule.type == rule.FONT_FACE_RULE:
-                    for prop in rule.style:
-                        if prop.name == 'src':
-                            urls = re.findall(r'url\(["\']?([^"\')]+)["\']?\)', prop.value)
-                            for url in urls:
-                                if not url.startswith('data:'):
-                                    ext = os.path.splitext(url.split('?')[0])[1].lower()
-                                    if ext in extensions:
-                                        fonts.append(urljoin(base_url, url))
-        except Exception:
-            pass
-
-        # Backup regex pass for any missed font URLs
-        ext_pattern = '|'.join(re.escape(e) for e in extensions)
-        pattern = rf'url\(["\']?([^"\')]+(?:{ext_pattern}))["\']?\)'
-        for url in re.findall(pattern, css_text, re.IGNORECASE):
-            if not url.startswith('data:'):
-                full_url = urljoin(base_url, url)
-                if full_url not in fonts:
-                    fonts.append(full_url)
+        for _, url, font_format in re.findall(pattern, css_text, re.IGNORECASE):
+            if not url or url.lower().startswith('data:'):
+                continue
+            url = urldefrag(urljoin(base_url, url)).url
+            ext = os.path.splitext(urlparse(url).path)[1].lower()
+            if ext not in Config.FONT_EXTS:
+                ext = FontExtractor.FORMATS.get(font_format.lower().replace('-variations', ''), '')
+            if ext in extensions:
+                fonts[url] = ext
 
         return fonts
 
     @staticmethod
-    def _download_font(url: str, dest_folder: Path) -> bool:
+    def _fetch_css(css_url: str, extensions: Set[str], seen: Set[str]) -> Dict[str, str]:
+        """Collect font URLs from a stylesheet and the stylesheets it imports"""
+        if css_url in seen or len(seen) >= 100:
+            return {}
+        seen.add(css_url)
+
+        import requests
+        try:
+            response = requests.get(css_url, timeout=10)
+            response.raise_for_status()
+        except Exception as e:
+            print(f"Warning: Could not fetch CSS from {css_url}: {e}")
+            return {}
+        return FontExtractor._scan_css(response.text, response.url, extensions, seen)
+
+    @staticmethod
+    def _scan_css(css_text: str, base_url: str, extensions: Set[str], seen: Set[str]) -> Dict[str, str]:
+        """Collect font URLs from CSS text, following @import rules"""
+        fonts = FontExtractor._extract_fonts_from_css(css_text, base_url, extensions)
+        for _, url in re.findall(r"""@import\s+(?:url\(\s*)?(["']?)([^"')\s]+)\1""", css_text, re.IGNORECASE):
+            fonts.update(FontExtractor._fetch_css(urljoin(base_url, url.rstrip(';')), extensions, seen))
+        return fonts
+
+    @staticmethod
+    def _download_font(url: str, extension: str, dest_folder: Path) -> bool:
         """Download a single font file"""
+        import requests
         try:
             response = requests.get(url, timeout=10)
             response.raise_for_status()
 
-            parsed = urlparse(url)
-            filename = os.path.basename(parsed.path).split('?')[0]
+            filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', unquote(os.path.basename(urlparse(url).path)))
+            if os.path.splitext(filename)[1].lower() not in Config.FONT_EXTS:
+                filename = (filename.strip('.') or 'font') + extension
 
-            # Ensure a font extension is present
-            if not any(filename.lower().endswith(ext) for ext in Config.FONT_EXTS):
-                filename += '.ttf'
+            filepath = dest_folder / filename
+            if filepath.is_file() and filepath.read_bytes() == response.content:
+                print(f"Already downloaded: {filepath.name}")
+                return True
 
-            filepath = PathUtils.ensure_unique(dest_folder / filename)
-
-            with open(filepath, 'wb') as f:
-                f.write(response.content)
-
+            filepath = PathUtils.ensure_unique(filepath)
+            filepath.write_bytes(response.content)
             print(f"Downloaded: {filepath.name}")
             return True
 
@@ -828,63 +955,51 @@ class FontExtractor:
 
     @staticmethod
     def _extract_from_url(url: str, dest_folder: Path, all_formats: bool):
-        """Fetch a page and collect all matching font URLs"""
+        """Fetch a page and download all matching fonts"""
+        import requests
+        from bs4 import BeautifulSoup
+
         extensions = FontExtractor._get_target_extensions(all_formats)
-        all_fonts: Set[str] = set()
+        fonts: Dict[str, str] = {}
+        seen: Set[str] = set()
 
         try:
             response = requests.get(url, timeout=10)
             response.raise_for_status()
-            soup = BeautifulSoup(response.text, 'html.parser')
+            soup = BeautifulSoup(response.content, 'html.parser')
 
-            # 1. Inline <style> blocks
+            base_tag = soup.find('base', href=True)
+            base = urljoin(response.url, base_tag['href']) if base_tag else response.url
+
             for style_tag in soup.find_all('style'):
-                fonts = FontExtractor._extract_fonts_from_css(
-                    style_tag.string or '', url, extensions
-                )
-                all_fonts.update(fonts)
+                fonts.update(FontExtractor._scan_css(style_tag.string or '', base, extensions, seen))
 
-            # 2. External stylesheets
-            for link in soup.find_all('link', rel='stylesheet'):
-                css_url = urljoin(url, link.get('href', ''))
-                try:
-                    css_response = requests.get(css_url, timeout=10)
-                    css_response.raise_for_status()
-                    fonts = FontExtractor._extract_fonts_from_css(
-                        css_response.text, css_url, extensions
-                    )
-                    all_fonts.update(fonts)
-                except Exception as e:
-                    print(f"Warning: Could not fetch CSS from {css_url}: {e}")
+            for link in soup.find_all('link', href=True):
+                rel = {value.lower() for value in link.get('rel', [])}
+                target = urljoin(base, link['href'])
+                kind = link.get('as', '').lower() if 'preload' in rel else ''
+                if 'stylesheet' in rel or kind == 'style':
+                    fonts.update(FontExtractor._fetch_css(target, extensions, seen))
+                elif kind == 'font':
+                    ext = os.path.splitext(urlparse(target).path)[1].lower()
+                    if ext in extensions:
+                        fonts[urldefrag(target).url] = ext
 
-            # 3. Google Fonts / font service links
-            for link in soup.find_all('link'):
-                href = link.get('href', '')
-                if 'fonts.googleapis.com' in href or 'fonts.gstatic.com' in href:
-                    try:
-                        font_response = requests.get(href, timeout=10)
-                        fonts = FontExtractor._extract_fonts_from_css(
-                            font_response.text, href, extensions
-                        )
-                        all_fonts.update(fonts)
-                    except Exception as e:
-                        print(f"Warning: Could not fetch fonts from {href}: {e}")
-
-            if not all_fonts:
+            if not fonts:
                 fmt_label = "fonts" if all_formats else "TTF fonts"
                 print(f"No {fmt_label} found on this webpage.")
                 return
 
             fmt_label = "font file(s)" if all_formats else "TTF font file(s)"
-            print(f"Found {len(all_fonts)} {fmt_label}")
+            print(f"Found {len(fonts)} {fmt_label}")
             print(f"Downloading to: {dest_folder}\n")
 
             success_count = sum(
-                FontExtractor._download_font(font_url, dest_folder)
-                for font_url in all_fonts
+                FontExtractor._download_font(font_url, ext, dest_folder)
+                for font_url, ext in fonts.items()
             )
 
-            print(f"\nSuccessfully downloaded {success_count}/{len(all_fonts)} fonts")
+            print(f"\nSuccessfully downloaded {success_count}/{len(fonts)} fonts")
             print(f"Location: {dest_folder}")
 
         except Exception as e:
@@ -909,21 +1024,21 @@ def run_command(cmd: str):
     clear()
     
     try:
-        if cmd == "Adjust Audio Volume":
+        if cmd == "Change Audio Volume":
             AudioProcessor.adjust_volume()
         elif cmd == "Compare Documents":
             DocumentProcessor.compare_documents()
-        elif cmd == "Duplicate Line Remover":
+        elif cmd == "Remove Duplicate Lines":
             DuplicateRemover.remove_duplicates()
-        elif cmd == "Extract Text":
+        elif cmd == "Extract Text from Images":
             TextExtractor.extract_text()
-        elif cmd == "Find Word":
+        elif cmd == "Find Text in Documents":
             FileSearcher.find_word()
-        elif cmd == "Keyword Line Extractor":
+        elif cmd == "Extract Lines by Keyword":
             KeywordProcessor.extract_lines()
-        elif cmd == "Replace Keyword":
+        elif cmd == "Replace Text in Files":
             KeywordProcessor.replace_keyword()
-        elif cmd == "Web Font Extractor":
+        elif cmd == "Download Web Fonts":
             FontExtractor.extract_fonts()
         elif cmd == "Quit":
             clear()
@@ -941,15 +1056,18 @@ def run_command(cmd: str):
 
 def main():
     """Main program loop"""
+    if not sys.stdin.isatty():
+        sys.exit("Error: Document Tools needs an interactive terminal")
+
     commands = [
-        "Adjust Audio Volume",
+        "Change Audio Volume",
         "Compare Documents",
-        "Duplicate Line Remover",
-        "Extract Text",
-        "Find Word",
-        "Keyword Line Extractor",
-        "Replace Keyword",
-        "Web Font Extractor",
+        "Download Web Fonts",
+        "Extract Lines by Keyword",
+        "Extract Text from Images",
+        "Find Text in Documents",
+        "Remove Duplicate Lines",
+        "Replace Text in Files",
         "Quit"
     ]
     
