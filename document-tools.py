@@ -1032,7 +1032,7 @@ def run_command(cmd: str):
             DuplicateRemover.remove_duplicates()
         elif cmd == "Extract Text from Images":
             TextExtractor.extract_text()
-        elif cmd == "Find Text in Documents":
+        elif cmd == "Find Word":
             FileSearcher.find_word()
         elif cmd == "Extract Lines by Keyword":
             KeywordProcessor.extract_lines()
@@ -1065,7 +1065,7 @@ def main():
         "Download Web Fonts",
         "Extract Lines by Keyword",
         "Extract Text from Images",
-        "Find Text in Documents",
+        "Find Word",
         "Remove Duplicate Lines",
         "Replace Text in Files",
         "Quit"
